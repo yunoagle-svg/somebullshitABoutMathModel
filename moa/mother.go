@@ -79,7 +79,8 @@ func Run(p *Problem, cfg Config) (*Result, error) {
 	return p.MOA(pop, cfg, rng), nil
 }
 
-func argMin(F []float64) int {
+func argMin(F []float64) int { 
+	// it return the index smallest value inside a slice of float numbers 
 	b := 0
 	for i := range F {
 		if F[i] < F[b] {

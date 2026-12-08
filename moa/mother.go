@@ -7,37 +7,33 @@ import (
 	"time"
 )
 
-// MOA = Mother Optimization Algorithm
-// Matousova, Trojovsky, Dehghani, Trojovska, Kostra,
-// Scientific Reports (2023) 13:10312 (Algorithm 1, Eq. 1 to 10).
+// MOA is the Mother Optimization Algorithm.
+// It improves a population through three phases in every iteration:
+//  1. Education: move towards the best population member (the mother).
+//  2. Advice: move away from a randomly selected worse member.
+//  3. Upbringing: make a random step that becomes smaller over time.
 //
-// A population of candidate solutions (the "children") is improved in 3
-// phases at every iteration:
-//
-//	Phase 1 Education  (exploration):  move towards the best member (the "mother")   Eq. 4, 5
-//	Phase 2 Advice     (exploration):  move AWAY from a worse member ("bad behavior") Eq. 6, 7, 8
-//	Phase 3 Upbringing (exploitation): small random step, smaller as t grows          Eq. 9, 10
-//
-// A new position is accepted only if F does not get worse.
-//
-// Adaptation: MOA works with real numbers, our X are integers with
-// 0 <= x <= n. Every new position computed with the formulas of the article
-// is ROUNDED, CLAMPED to [0, n] (lb = 0, ub = n_{m,t}) and REPAIRED before
-// it is evaluated. Without the repair almost every candidate is infeasible
-// and rejected, and nothing improves.
+// Every generated position is rounded, restricted to its variable bounds,
+// repaired, and accepted only when its comparison value does not get worse.
 
-// Config is what the user can set.
+// Config contains the settings that control one MOA run.
 type Config struct {
-	PopSize    int   // number of initial solutions
-	Iterations int   // stopping criterion
-	RepairIter int   // effort of the repair function (moves per candidate)
-	Seed       int64 // random seed, 0 = pick one from the clock
+	PopSize    int   // number of candidate solutions
+	Iterations int   // number of MOA iterations
+	RepairIter int   // repair attempts for each generated candidate
+	Seed       int64 // random seed; zero means choose a seed from the clock
 }
 
+// DefaultConfig returns the standard settings used by the project.
 func DefaultConfig() Config {
-	return Config{PopSize: 5, Iterations: 50, RepairIter: 1500}
+	return Config{
+		PopSize:    5,
+		Iterations: 50,
+		RepairIter: 1500,
+	}
 }
 
+// validate checks that the configuration is inside the supported limits.
 func (c Config) validate() error {
 	switch {
 	case c.PopSize < 2 || c.PopSize > 500:
@@ -46,157 +42,204 @@ func (c Config) validate() error {
 		return fmt.Errorf("iterations must be between 1 and 100000 (got %d)", c.Iterations)
 	case c.RepairIter < 0 || c.RepairIter > 1000000:
 		return fmt.Errorf("repair effort must be between 0 and 1000000 (got %d)", c.RepairIter)
+	default:
+		return nil
 	}
-	return nil
 }
 
-// Result is what a run gives back.
+// Result contains the best solution and statistics from one completed run.
 type Result struct {
 	Problem      *Problem
-	Config       Config        // Seed is the seed really used
-	Best         Solution      // best solution found
-	Eval         Evaluation    // everything about Best
-	InitialBestF float64       // best F of the initial population
-	History      []float64     // best F after each iteration (convergence figure)
-	TimeToBest   time.Duration // when the best solution was found
-	TotalTime    time.Duration // duration of the MOA loop (population generation not included)
-	Evals        int           // number of evaluations of F
+	Config       Config
+	Best         Solution
+	Eval         Evaluation
+	InitialBestF float64
+	History      []float64
+	TimeToBest   time.Duration
+	TotalTime    time.Duration
+	Evals        int
 }
 
-// Run generates the initial population and runs MOA.
-func Run(p *Problem, cfg Config) (*Result, error) {
-	if err := cfg.validate(); err != nil {
+// Run validates the settings, creates the random generator and initial
+// population, then starts MOA.
+func Run(p *Problem, config Config) (*Result, error) {
+	if err := config.validate(); err != nil {
 		return nil, err
 	}
-	if cfg.Seed == 0 {
-		cfg.Seed = time.Now().UnixNano()
+
+	if config.Seed == 0 {
+		config.Seed = time.Now().UnixNano()
 	}
-	rng := rand.New(rand.NewSource(cfg.Seed))
-	pop, err := p.GeneratePopulation(cfg.PopSize, rng)
+
+	rng := rand.New(rand.NewSource(config.Seed))
+	initialPopulation, err := p.GeneratePopulation(config.PopSize, rng)
 	if err != nil {
 		return nil, err
 	}
-	return p.MOA(pop, cfg, rng), nil
+
+	return p.MOA(initialPopulation, config, rng), nil
 }
 
-func argMin(F []float64) int { 
-	// it return the index smallest value inside a slice of float numbers 
-	b := 0
-	for i := range F {
-		if F[i] < F[b] {
-			b = i
+// argMin returns the index of the smallest value in values.
+// The caller must provide a non-empty slice.
+func argMin(values []float64) int {
+	bestIndex := 0
+	for i := 1; i < len(values); i++ {
+		if values[i] < values[bestIndex] {
+			bestIndex = i
 		}
 	}
-	return b
+	return bestIndex
 }
 
-// candidateFrom turns a vector of real numbers (one per cell) into a
-// solution: round, clamp to [0, n], repair.
-func (p *Problem) candidateFrom(v []float64, rng *rand.Rand, repairIter int) Solution {
-	c := NewSolution(p)
-	for j := range c {
-		x := int(math.Round(v[j]))
-		if n := p.Sessions[c[j].Module][c[j].Type]; x > n {
-			x = n
+// candidateFrom converts the real-valued MOA position into a validly bounded
+// integer solution, then asks Repair to reduce any remaining constraint violations.
+func (p *Problem) candidateFrom(position []float64, rng *rand.Rand, repairAttempts int) Solution {
+	candidate := NewSolution(p)
+
+	for i := range candidate {
+		value := int(math.Round(position[i]))
+		cell := candidate[i]
+		maximum := p.Sessions[cell.Module][cell.Type]
+
+		// Keep the integer decision variable inside its individual bounds.
+		if value > maximum {
+			value = maximum
 		}
-		if x < 0 {
-			x = 0
+		if value < 0 {
+			value = 0
 		}
-		c[j].X = x
+
+		candidate[i].X = value
 	}
-	p.Repair(c, rng, repairIter)
-	return c
+
+	p.Repair(candidate, rng, repairAttempts)
+	return candidate
 }
 
-// MOA runs the algorithm from the given initial population (it is copied, so
-// the same population can be given to several algorithms). Only
-// cfg.Iterations, cfg.RepairIter and cfg.Seed are used here.
-func (p *Problem) MOA(initial []Solution, cfg Config, rng *rand.Rand) *Result {
-	start := time.Now()
-	N := len(initial)
-	pop := make([]Solution, N)
-	F := make([]float64, N) // F[i] = F(pop[i])   (Eq. 3)
-	evals := 0
+// MOA runs the optimization algorithm using the supplied initial population.
+// The initial solutions are cloned, so this method does not modify the caller's slice.
+func (p *Problem) MOA(initial []Solution, config Config, rng *rand.Rand) *Result {
+	startTime := time.Now()
+	populationSize := len(initial)
+
+	// The algorithm keeps solutions and their comparison values in matching positions:
+	// population[i] is evaluated by fitness[i].
+	population := make([]Solution, populationSize)
+	fitness := make([]float64, populationSize)
+	evaluationCount := 0
+
 	for i := range initial {
-		pop[i] = initial[i].Clone()
-		F[i] = p.F(pop[i])
-		evals++
+		population[i] = initial[i].Clone()
+		fitness[i] = p.F(population[i])
+		evaluationCount++
 	}
 
-	m := len(pop[0]) // number of decision variables (one per cell)
-	ub := make([]float64, m)
-	for j := range ub {
-		ub[j] = float64(p.Sessions[pop[0][j].Module][pop[0][j].Type]) // upper bound n_{m,t}
+	// There is one MOA coordinate for every Cell in a Solution.
+	variableCount := len(population[0])
+	upperBounds := make([]float64, variableCount)
+	for variable := 0; variable < variableCount; variable++ {
+		cell := population[0][variable]
+		upperBounds[variable] = float64(p.Sessions[cell.Module][cell.Type])
 	}
-	rand2 := func() float64 { return float64(1 + rng.Intn(2)) } // rand(2) of the article: 1 or 2
 
-	res := &Result{Problem: p, Config: cfg}
-	b := argMin(F)
-	bestF := F[b]
-	best := pop[b].Clone()
-	res.InitialBestF = bestF
+	// rand2 is the article's rand(2): it returns either 1 or 2.
+	rand2 := func() float64 {
+		return float64(1 + rng.Intn(2))
+	}
 
-	v := make([]float64, m) // new position, real numbers
+	result := &Result{
+		Problem: p,
+		Config:  config,
+	}
 
-	// try the candidate described by v for member i: accept it if F does not get worse (Eq. 5, 8, 10)
-	try := func(i int) {
-		c := p.candidateFrom(v, rng, cfg.RepairIter)
-		fc := p.F(c)
-		evals++
-		if fc <= F[i] {
-			pop[i], F[i] = c, fc
+	bestIndex := argMin(fitness)
+	bestFitness := fitness[bestIndex]
+	bestSolution := population[bestIndex].Clone()
+	result.InitialBestF = bestFitness
+
+	// position temporarily stores the real-valued coordinates produced by a phase.
+	position := make([]float64, variableCount)
+
+	// evaluateAndMaybeAccept converts position into a candidate and replaces
+	// population[i] only if the candidate's comparison value is no worse.
+	evaluateAndMaybeAccept := func(i int) {
+		candidate := p.candidateFrom(position, rng, config.RepairIter)
+		candidateFitness := p.F(candidate)
+		evaluationCount++
+
+		if candidateFitness <= fitness[i] {
+			population[i] = candidate
+			fitness[i] = candidateFitness
 		}
 	}
 
-	for t := 1; t <= cfg.Iterations; t++ {
-		// line 6 of Algorithm 1: the mother is the best member
-		mother := pop[argMin(F)].Clone()
+	// Main MOA loop.
+	for iteration := 1; iteration <= config.Iterations; iteration++ {
+		// The best current population member is the mother for this iteration.
+		motherIndex := argMin(fitness)
+		mother := population[motherIndex].Clone()
 
-		for i := 0; i < N; i++ {
-			// Phase 1: education.  x_new = x + rand(0,1) * (M - rand(2) * x)
-			for j := 0; j < m; j++ {
-				x := float64(pop[i][j].X)
-				v[j] = x + rng.Float64()*(float64(mother[j].X)-rand2()*x)
+		// Improve each population member in turn.
+		for member := 0; member < populationSize; member++ {
+
+			// PHASE 1 — EDUCATION
+			// Move the member towards the mother using the article's equation.
+			for variable := 0; variable < variableCount; variable++ {
+				current := float64(population[member][variable].X)
+				motherValue := float64(mother[variable].X)
+				position[variable] = current + rng.Float64()*(motherValue-rand2()*current)
 			}
-			try(i)
+			evaluateAndMaybeAccept(member)
 
-			// Phase 2: advice. BB_i = members that are WORSE than i (F_k > F_i);
-			// one of them is chosen at random and member i moves away from it.
-			// x_new = x + rand(0,1) * (x - rand(2) * SBB)
-			var bb []int
-			for k := 0; k < N; k++ {
-				if F[k] > F[i] {
-					bb = append(bb, k)
+			// PHASE 2 — ADVICE
+			// Collect members whose current fitness is worse than this member's fitness.
+			var worseMembers []int
+			for other := 0; other < populationSize; other++ {
+				if fitness[other] > fitness[member] {
+					worseMembers = append(worseMembers, other)
 				}
 			}
-			if len(bb) > 0 { // the worst member has nobody worse: skip the phase
-				sbb := pop[bb[rng.Intn(len(bb))]]
-				for j := 0; j < m; j++ {
-					x := float64(pop[i][j].X)
-					v[j] = x + rng.Float64()*(x-rand2()*float64(sbb[j].X))
+
+			// The worst member has no member worse than itself, so this phase is skipped.
+			if len(worseMembers) > 0 {
+				selected := worseMembers[rng.Intn(len(worseMembers))]
+				worseSolution := population[selected]
+
+				for variable := 0; variable < variableCount; variable++ {
+					current := float64(population[member][variable].X)
+					worseValue := float64(worseSolution[variable].X)
+					position[variable] = current + rng.Float64()*(current-rand2()*worseValue)
 				}
-				try(i)
+				evaluateAndMaybeAccept(member)
 			}
 
-			// Phase 3: upbringing.  x_new = x + (1 - 2*rand(0,1)) * (ub - lb) / t
-			for j := 0; j < m; j++ {
-				v[j] = float64(pop[i][j].X) + (1-2*rng.Float64())*ub[j]/float64(t)
+			// PHASE 3 — UPBRINGING
+			// Make a random step whose maximum size decreases as iteration increases.
+			for variable := 0; variable < variableCount; variable++ {
+				current := float64(population[member][variable].X)
+				randomDirection := 1 - 2*rng.Float64()
+				position[variable] = current + randomDirection*upperBounds[variable]/float64(iteration)
 			}
-			try(i)
+			evaluateAndMaybeAccept(member)
 		}
 
-		// line 20: save the best solution so far
-		if b := argMin(F); F[b] < bestF {
-			bestF = F[b]
-			best = pop[b].Clone()
-			res.TimeToBest = time.Since(start)
+		// Save a new global best after all members have completed this iteration.
+		currentBestIndex := argMin(fitness)
+		if fitness[currentBestIndex] < bestFitness {
+			bestFitness = fitness[currentBestIndex]
+			bestSolution = population[currentBestIndex].Clone()
+			result.TimeToBest = time.Since(startTime)
 		}
-		res.History = append(res.History, bestF)
+
+		// Store the best value so far, not merely the best value of this iteration.
+		result.History = append(result.History, bestFitness)
 	}
 
-	res.Best = best
-	res.Eval = p.Evaluate(best)
-	res.TotalTime = time.Since(start)
-	res.Evals = evals
-	return res
+	result.Best = bestSolution
+	result.Eval = p.Evaluate(bestSolution)
+	result.TotalTime = time.Since(startTime)
+	result.Evals = evaluationCount
+
+	return result
 }

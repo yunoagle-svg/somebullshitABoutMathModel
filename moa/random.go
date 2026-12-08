@@ -6,107 +6,122 @@ import (
 	"math/rand"
 )
 
-// Step 3 of the subject: a random FEASIBLE solution.
-//
-// Key idea: the slot k does not matter for constraints 1, 2, 3, 4 (rate) and 5,
-// they only depend on the TOTAL attended per (module, type). The slots only
-// matter for constraint 4 (every category present in every slot). So:
-//
-//	A) choose the totals so that those constraints hold
-//	B) spread each total randomly over the 3 slots so that the last one holds
-
+// These limits control the search used to create an initial feasible solution.
 const (
-	repairMoves = 3000 // moves of the repair loop in step A
-	spreadTries = 200  // random spreads tried in step B
-	maxAttempts = 300  // attempts before giving up (the data may have no solution)
+	repairMoves = 3000 // attempts to repair module/type attendance totals
+	spreadTries = 200  // attempts to distribute totals over time slots
+	maxAttempts = 300  // attempts to create a feasible solution before returning an error
 )
 
-// spread puts `total` sessions of (m,t) into random slots, one at a time.
-func (s Solution) spread(m int, t T, total int, rng *rand.Rand) {
-	for k := K(0); k < NK; k++ {
-		s.Set(m, t, k, 0)
+// spread distributes a fixed number of sessions randomly across the time slots.
+// The total number of sessions stays unchanged.
+func (s Solution) spread(module int, sessionType T, total int, rng *rand.Rand) {
+	// Start with zero sessions in every slot.
+	for slot := K(0); slot < NK; slot++ {
+		s.Set(module, sessionType, slot, 0)
 	}
-	for i := 0; i < total; i++ {
-		k := K(rng.Intn(NK))
-		s.Set(m, t, k, s.Get(m, t, k)+1)
+
+	// Add the required sessions one at a time to randomly selected slots.
+	for session := 0; session < total; session++ {
+		slot := K(rng.Intn(NK))
+		current := s.Get(module, sessionType, slot)
+		s.Set(module, sessionType, slot, current+1)
 	}
 }
 
-// tryRandomFeasible is one attempt: it returns false when it gets stuck.
+// tryRandomFeasible makes one attempt to create a feasible solution.
+// It returns false if it cannot satisfy all constraints in this attempt.
 func (p *Problem) tryRandomFeasible(rng *rand.Rand) (Solution, bool) {
-	s := NewSolution(p)
-	N := p.N()
+	solution := NewSolution(p)
 
-	// Step A: start every total at the minimum attendance ceil(tau_t * n)
-	// (stored in slot 0 for now), then repair: add or remove 1 session at
-	// random and keep the change only if the violation does not get worse.
-	for m := 0; m < N; m++ {
-		for t := T(0); t < NT; t++ {
-			n := p.Sessions[m][t]
-			min := int(math.Ceil(p.Tau[t]*float64(n) - 1e-9))
-			if min > n {
-				min = n
+	// STEP A: choose attendance totals without considering the time slots.
+	// Store each total temporarily in slot 0; the other slots remain zero.
+	for module := 0; module < p.N(); module++ {
+		for sessionType := T(0); sessionType < NT; sessionType++ {
+			maximum := p.Sessions[module][sessionType]
+			minimum := int(math.Ceil(p.Tau[sessionType]*float64(maximum) - 1e-9))
+			if minimum > maximum {
+				minimum = maximum
 			}
-			s.Set(m, t, 0, min)
+			solution.Set(module, sessionType, 0, minimum)
 		}
 	}
-	cur := p.ViolationsWithoutSlots(s)
-	for it := 0; it < repairMoves && cur > 1e-9; it++ {
-		m, t := rng.Intn(N), T(rng.Intn(NT))
-		step := 1
+
+	// Repair the totals against constraints that do not depend on time slots.
+	currentViolation := p.ViolationsWithoutSlots(solution)
+	for attempt := 0; attempt < repairMoves && currentViolation > 1e-9; attempt++ {
+		module := rng.Intn(p.N())
+		sessionType := T(rng.Intn(NT))
+
+		change := 1
 		if rng.Intn(2) == 0 {
-			step = -1
+			change = -1
 		}
-		old := s.Get(m, t, 0)
-		if old+step < 0 || old+step > p.Sessions[m][t] {
+
+		oldValue := solution.Get(module, sessionType, 0)
+		newValue := oldValue + change
+		maximum := p.Sessions[module][sessionType]
+		if newValue < 0 || newValue > maximum {
 			continue
 		}
-		s.Set(m, t, 0, old+step)
-		if v := p.ViolationsWithoutSlots(s); v <= cur {
-			cur = v
+
+		solution.Set(module, sessionType, 0, newValue)
+		newViolation := p.ViolationsWithoutSlots(solution)
+		if newViolation <= currentViolation {
+			currentViolation = newViolation
 		} else {
-			s.Set(m, t, 0, old) // worse: undo
+			solution.Set(module, sessionType, 0, oldValue)
 		}
 	}
-	if cur > 1e-9 {
-		return s, false
+
+	if currentViolation > 1e-9 {
+		return solution, false
 	}
 
-	// Step B: spread each total over the slots until every category is present in every slot.
-	for try := 0; try < spreadTries; try++ {
-		for m := 0; m < N; m++ {
-			for t := T(0); t < NT; t++ {
-				s.spread(m, t, s.Attended(m, t), rng)
+	// STEP B: distribute each total across the slots. The totals remain fixed.
+	// Try different random distributions until every hard constraint is satisfied.
+	for attempt := 0; attempt < spreadTries; attempt++ {
+		for module := 0; module < p.N(); module++ {
+			for sessionType := T(0); sessionType < NT; sessionType++ {
+				total := solution.Attended(module, sessionType)
+				solution.spread(module, sessionType, total, rng)
 			}
 		}
-		if p.Feasible(s) {
-			return s, true
+
+		if p.Feasible(solution) {
+			return solution, true
 		}
 	}
-	return s, false
+
+	return solution, false
 }
 
-// RandomFeasible returns a random solution that respects every hard
-// constraint. It retries until an attempt works (about 1 in 3 does on the
-// course data) and gives an error if the data seems to have no solution.
+// RandomFeasible returns one randomly generated solution satisfying all
+// hard constraints. It stops after maxAttempts rather than looping forever.
 func (p *Problem) RandomFeasible(rng *rand.Rand) (Solution, error) {
-	for i := 0; i < maxAttempts; i++ {
-		if s, ok := p.tryRandomFeasible(rng); ok {
-			return s, nil
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if solution, ok := p.tryRandomFeasible(rng); ok {
+			return solution, nil
 		}
 	}
-	return nil, fmt.Errorf("no feasible solution found after %d attempts: the constraints of %q may be impossible to satisfy together (check Hmax, Prodmin, B and Bmax)", maxAttempts, p.Source)
+
+	return nil, fmt.Errorf(
+		"no feasible solution found after %d attempts: constraints for %q may be impossible together (check Hmax, Prodmin, B and Bmax)",
+		maxAttempts, p.Source,
+	)
 }
 
-// GeneratePopulation (step 12) returns `size` random feasible solutions.
+// GeneratePopulation creates the requested number of feasible solutions.
 func (p *Problem) GeneratePopulation(size int, rng *rand.Rand) ([]Solution, error) {
-	pop := make([]Solution, size)
-	for i := range pop {
-		s, err := p.RandomFeasible(rng)
+	population := make([]Solution, size)
+
+	for i := 0; i < size; i++ {
+		solution, err := p.RandomFeasible(rng)
 		if err != nil {
 			return nil, err
 		}
-		pop[i] = s
+		population[i] = solution
 	}
-	return pop, nil
+
+	return population, nil
 }

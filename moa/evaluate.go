@@ -1,51 +1,53 @@
 package moa
 
-// Objective function and constraints of the subject (sections 4 to 7 of
-// "Objective_and_Constraints_Formulas.pdf"), computed in ONE pass over the
-// cells. Evaluate gives every intermediate quantity (for display and export);
-// F, Violations and Feasible are the light versions the algorithms call
-// thousands of times.
+// This file calculates the objective function and all hard-constraint violations.
+// Evaluate returns all details; F and the violation methods are smaller helpers
+// used repeatedly by the optimization algorithm.
 
-// Violations is, for every hard constraint, how much it is broken
-// ([u]+ = max(0,u) in the PDF). 0 means the constraint is respected.
+// Violations stores how much each hard constraint is broken.
+// A value of zero means that the corresponding constraint is satisfied.
 type Violations struct {
-	Skills   float64 // constraint 1: B_j <= L_j <= Bmax_j
-	Workload float64 // constraint 2: H <= Hmax
-	Limit    float64 // constraint 3: sum_k x <= n
-	Rate     float64 // constraint 4 (first part): attendance rate per category and type >= tau_t
-	Slots    float64 // constraint 4 (second part): every category present in every slot (>= epsilon)
-	Prod     float64 // constraint 5: Prod >= Prodmin
-	Domain   float64 // x >= 0
+	Skills   float64 // B_j <= L_j <= Bmax_j
+	Workload float64 // total hours H <= Hmax
+	Limit    float64 // attended sessions <= available sessions
+	Rate     float64 // attendance rate for each category and session type >= tau_t
+	Slots    float64 // every category/type must be present in every slot >= epsilon
+	Prod     float64 // productivity >= ProdMin
+	Domain   float64 // every decision variable x >= 0
 }
 
-// Total is constraintViolations(X).
+// Total returns the sum of all hard-constraint violations.
 func (v Violations) Total() float64 {
 	return v.Skills + v.Workload + v.Limit + v.Rate + v.Slots + v.Prod + v.Domain
 }
 
-// WithoutSlots is the part of the violations that does not depend on the
-// slots (used to build random solutions in two steps, see random.go).
-func (v Violations) WithoutSlots() float64 { return v.Total() - v.Slots }
-
-// Evaluation is everything computed from one solution.
-type Evaluation struct {
-	Marks   []float64 // estimated mark of each module (out of 20)
-	AvgMark float64   // weighted average mark
-	Prod    float64   // overall productivity
-	Pen     float64   // sessions attended in not-recommended slots
-	Hours   float64   // total workload H
-	Levels  []float64 // level reached for each skill, L_j
-	Viol    Violations
-	Z       float64 // objective function (to minimize)
-	F       float64 // comparison function F = Z + alpha * violations
+// WithoutSlots returns the total violation except for the slot-presence constraint.
+// Initial-solution generation uses this before it distributes sessions over slots.
+func (v Violations) WithoutSlots() float64 {
+	return v.Total() - v.Slots
 }
 
-// Feasible is true when no hard constraint is broken (small tolerance
-// because floating point numbers are added).
-func (e Evaluation) Feasible() bool { return e.Viol.Total() < 1e-9 }
+// Evaluation contains all quantities calculated from one complete solution.
+type Evaluation struct {
+	Marks   []float64 // estimated mark for each module
+	AvgMark float64   // weighted average mark
+	Prod    float64   // total productivity
+	Pen     float64   // sessions in not-recommended slots
+	Hours   float64   // total workload
+	Levels  []float64 // achieved level for each skill
+	Viol    Violations
+	Z       float64 // original objective function
+	F       float64 // comparison value: Z + alpha * total violation
+}
 
-// scratch holds the same numbers in fixed-size arrays so that evaluating a
-// solution does not allocate memory.
+// Feasible reports whether every hard constraint is satisfied.
+// The small tolerance handles floating-point rounding errors.
+func (e Evaluation) Feasible() bool {
+	return e.Viol.Total() < 1e-9
+}
+
+// scratch is temporary storage used during evaluation.
+// Fixed-size arrays avoid allocating slices every time MOA evaluates a candidate.
 type scratch struct {
 	marks  [MaxModules]float64
 	levels [MaxSkills]float64
@@ -57,119 +59,147 @@ type scratch struct {
 	z, f   float64
 }
 
-func pos(u float64) float64 { // [u]+
-	if u > 0 {
-		return u
+// positivePart returns max(0, value), written [value]+ in the mathematical model.
+func positivePart(value float64) float64 {
+	if value > 0 {
+		return value
 	}
 	return 0
 }
 
-func (p *Problem) evaluate(s Solution, c *scratch) {
-	*c = scratch{}
-	var (
-		tot  [MaxModules][NT]float64  // sum_k x_{m,t,k}
-		slot [MaxCats][NT][NK]float64 // sum_m cat(m,g) x_{m,t,k}
-		rate [MaxCats][NT]float64     // sum_m cat(m,g) r_{m,t}
-		v    Violations
-	)
-	P := p.P()
+// evaluate performs all calculations for a solution and stores them in result.
+// It is shared by Evaluate, F and the constraint-checking methods.
+func (p *Problem) evaluate(solution Solution, result *scratch) {
+	*result = scratch{} // reset every calculated value
 
-	// one pass over the cells: H, Prod, Pen, L_j and the sums above
-	for _, cell := range s {
+	// Aggregated values needed by the formulas.
+	var (
+		attended [MaxModules][NT]float64  // total sessions for each module and type
+		bySlot   [MaxCats][NT][NK]float64 // sessions by category, type and slot
+		rates    [MaxCats][NT]float64     // summed attendance rates by category and type
+		viol     Violations
+	)
+
+	// PASS 1: calculate totals that can be accumulated directly from each Cell.
+	for _, cell := range solution {
 		x := float64(cell.X)
-		m, t, k := cell.Module, cell.Type, cell.Slot
+		module, sessionType, slot := cell.Module, cell.Type, cell.Slot
+
 		if cell.X < 0 {
-			v.Domain -= x
+			viol.Domain -= x
 		}
-		tot[m][t] += x
-		slot[p.Category[m]][t][k] += x
-		c.hours += p.Hours[m][t] * x
-		c.prod += p.Gamma[m][t] * x
-		c.pen += p.NotRec[m][t][k] * x
-		for j := 0; j < P; j++ {
-			c.levels[j] += p.A[m][t][j] * x
+
+		attended[module][sessionType] += x
+		category := p.Category[module]
+		bySlot[category][sessionType][slot] += x
+
+		result.hours += p.Hours[module][sessionType] * x
+		result.prod += p.Gamma[module][sessionType] * x
+		result.pen += p.NotRec[module][sessionType][slot] * x
+
+		for skill := 0; skill < p.P(); skill++ {
+			result.levels[skill] += p.A[module][sessionType][skill] * x
 		}
 	}
 
-	// marks, attendance rates, constraint 3
-	num, den := 0.0, 0.0
-	for m := 0; m < p.N(); m++ {
-		mark := p.G0[m]
-		for t := 0; t < NT; t++ {
-			n := float64(p.Sessions[m][t])
-			r := tot[m][t] / n // r_{m,t}
-			mark += p.Beta[m][t] * r
-			rate[p.Category[m]][t] += r
-			v.Limit += pos(tot[m][t] - n)
+	// PASS 2: calculate module marks, attendance rates and session-limit violations.
+	weightedMarkTotal := 0.0
+	weightTotal := 0.0
+
+	for module := 0; module < p.N(); module++ {
+		mark := p.G0[module]
+
+		for sessionType := T(0); sessionType < NT; sessionType++ {
+			available := float64(p.Sessions[module][sessionType])
+			attendanceRate := attended[module][sessionType] / available
+
+			mark += p.Beta[module][sessionType] * attendanceRate
+			category := p.Category[module]
+			rates[category][sessionType] += attendanceRate
+
+			viol.Limit += positivePart(attended[module][sessionType] - available)
 		}
+
 		if mark > 20 {
 			mark = 20
 		}
-		c.marks[m] = mark // G^_m = min(20, G0 + sum_t beta * r)
-		num += p.Rho[m] * mark
-		den += p.Rho[m]
-	}
-	c.avg = num / den // G_bar
+		result.marks[module] = mark
 
-	// constraint 4: rate per category and type, and presence in every slot
-	for g := 0; g < p.G(); g++ {
-		for t := 0; t < NT; t++ {
-			v.Rate += pos(p.Tau[t]*p.CatSize[g] - rate[g][t])
-			for k := 0; k < NK; k++ {
-				v.Slots += pos(p.Epsilon - slot[g][t][k])
+		weightedMarkTotal += p.Rho[module] * mark
+		weightTotal += p.Rho[module]
+	}
+
+	result.avg = weightedMarkTotal / weightTotal
+
+	// PASS 3: calculate category attendance and time-slot presence violations.
+	for category := 0; category < p.G(); category++ {
+		for sessionType := T(0); sessionType < NT; sessionType++ {
+			minimumRate := p.Tau[sessionType] * p.CatSize[category]
+			viol.Rate += positivePart(minimumRate - rates[category][sessionType])
+
+			for slot := K(0); slot < NK; slot++ {
+				viol.Slots += positivePart(p.Epsilon - bySlot[category][sessionType][slot])
 			}
 		}
 	}
-	for j := 0; j < P; j++ { // constraint 1
-		v.Skills += pos(p.B[j]-c.levels[j]) + pos(c.levels[j]-p.Bmax[j])
-	}
-	v.Workload = pos(c.hours - p.Hmax) // constraint 2
-	v.Prod = pos(p.ProdMin - c.prod)   // constraint 5
 
-	c.viol = v
-	c.z = -c.avg - p.Mu*c.prod + p.Lambda*c.pen // Z = -G_bar - mu*Prod + lambda*Pen
-	c.f = c.z + p.Alpha*v.Total()               // F = Z + alpha * violations
+	// Skill-level bounds, maximum workload and minimum productivity.
+	for skill := 0; skill < p.P(); skill++ {
+		level := result.levels[skill]
+		viol.Skills += positivePart(p.B[skill]-level) + positivePart(level-p.Bmax[skill])
+	}
+
+	viol.Workload = positivePart(result.hours - p.Hmax)
+	viol.Prod = positivePart(p.ProdMin - result.prod)
+	result.viol = viol
+
+	// Original objective: minimize -average mark - mu*productivity + lambda*penalty.
+	result.z = -result.avg - p.Mu*result.prod + p.Lambda*result.pen
+
+	// Comparison value adds a penalty for every hard-constraint violation.
+	result.f = result.z + p.Alpha*viol.Total()
 }
 
-// Evaluate computes everything about s.
-func (p *Problem) Evaluate(s Solution) Evaluation {
-	var c scratch
-	p.evaluate(s, &c)
+// Evaluate returns all calculated values for a solution.
+func (p *Problem) Evaluate(solution Solution) Evaluation {
+	var result scratch
+	p.evaluate(solution, &result)
+
 	return Evaluation{
-		Marks:   append([]float64(nil), c.marks[:p.N()]...),
-		AvgMark: c.avg,
-		Prod:    c.prod,
-		Pen:     c.pen,
-		Hours:   c.hours,
-		Levels:  append([]float64(nil), c.levels[:p.P()]...),
-		Viol:    c.viol,
-		Z:       c.z,
-		F:       c.f,
+		Marks:   append([]float64(nil), result.marks[:p.N()]...),
+		AvgMark: result.avg,
+		Prod:    result.prod,
+		Pen:     result.pen,
+		Hours:   result.hours,
+		Levels:  append([]float64(nil), result.levels[:p.P()]...),
+		Viol:    result.viol,
+		Z:       result.z,
+		F:       result.f,
 	}
 }
 
-// F is the comparison function F(X) = Z(X) + alpha * constraintViolations(X).
-func (p *Problem) F(s Solution) float64 {
-	var c scratch
-	p.evaluate(s, &c)
-	return c.f
+// F returns the comparison function used to rank two candidate solutions.
+func (p *Problem) F(solution Solution) float64 {
+	var result scratch
+	p.evaluate(solution, &result)
+	return result.f
 }
 
-// Violations is constraintViolations(X).
-func (p *Problem) Violations(s Solution) float64 {
-	var c scratch
-	p.evaluate(s, &c)
-	return c.viol.Total()
+// Violations returns the sum of all hard-constraint violations.
+func (p *Problem) Violations(solution Solution) float64 {
+	var result scratch
+	p.evaluate(solution, &result)
+	return result.viol.Total()
 }
 
-// ViolationsWithoutSlots is constraintViolations(X) without constraint 4b.
-func (p *Problem) ViolationsWithoutSlots(s Solution) float64 {
-	var c scratch
-	p.evaluate(s, &c)
-	return c.viol.WithoutSlots()
+// ViolationsWithoutSlots returns all violations except the slot-presence constraint.
+func (p *Problem) ViolationsWithoutSlots(solution Solution) float64 {
+	var result scratch
+	p.evaluate(solution, &result)
+	return result.viol.WithoutSlots()
 }
 
-// Feasible is true when s respects every hard constraint.
-func (p *Problem) Feasible(s Solution) bool {
-	return p.Violations(s) < 1e-9
+// Feasible reports whether a solution satisfies all hard constraints.
+func (p *Problem) Feasible(solution Solution) bool {
+	return p.Violations(solution) < 1e-9
 }

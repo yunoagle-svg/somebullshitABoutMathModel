@@ -2,30 +2,41 @@ package moa
 
 import "math/rand"
 
-// Repair (step 7) brings s back towards the feasible region, in place.
+// Repair tries to reduce constraint violations in a solution.
+// It changes the solution in place and returns true if it becomes feasible.
 //
-// Up to maxIter times: add or remove 1 session in a random cell and keep the
-// change only if the total violation does not get worse; stop as soon as it
-// is 0. The moves always stay inside 0 <= x <= n.
-// It returns true if s is feasible at the end.
-func (p *Problem) Repair(s Solution, rng *rand.Rand, maxIter int) bool {
-	cur := p.Violations(s)
-	for it := 0; it < maxIter && cur > 1e-9; it++ {
-		c := rng.Intn(len(s)) // random cell (m,t,k)
-		step := 1
+// Each attempt chooses one random decision variable and tries to change it by
+// exactly +1 or -1. A change is kept only when total violation does not increase.
+func (p *Problem) Repair(solution Solution, rng *rand.Rand, maxAttempts int) bool {
+	currentViolation := p.Violations(solution)
+
+	for attempt := 0; attempt < maxAttempts && currentViolation > 1e-9; attempt++ {
+		cellIndex := rng.Intn(len(solution))
+
+		change := 1
 		if rng.Intn(2) == 0 {
-			step = -1
+			change = -1
 		}
-		old := s[c].X
-		if old+step < 0 || old+step > p.Sessions[s[c].Module][s[c].Type] {
+
+		oldValue := solution[cellIndex].X
+		newValue := oldValue + change
+		cell := solution[cellIndex]
+		maximum := p.Sessions[cell.Module][cell.Type]
+
+		// Do not allow a value outside its individual bounds [0, maximum].
+		if newValue < 0 || newValue > maximum {
 			continue
 		}
-		s[c].X = old + step
-		if v := p.Violations(s); v <= cur {
-			cur = v // not worse: keep
+
+		solution[cellIndex].X = newValue
+		newViolation := p.Violations(solution)
+
+		if newViolation <= currentViolation {
+			currentViolation = newViolation // keep an equal or better move
 		} else {
-			s[c].X = old // worse: undo
+			solution[cellIndex].X = oldValue // undo a move that made things worse
 		}
 	}
-	return cur < 1e-9
+
+	return currentViolation < 1e-9
 }

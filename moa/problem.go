@@ -96,7 +96,6 @@ func (p *Problem) P() int { return len(p.SkillNames) }    // number of skills
 func (p *Problem) G() int { return len(p.CategoryNames) } // number of categories
 
 
-// LoadProblem reads the data from an Excel file (see README for the format).
 func LoadProblem(path string) (*Problem, error) {
 	f, err := excelize.OpenFile(path)
 	if err != nil {

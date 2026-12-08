@@ -1,55 +1,67 @@
 package moa
 
-// Cell is one decision variable x_{m,t,k}: the number of sessions of module
-// Module, type Type, that the student attends in time slot Slot.
+// Cell is one decision variable x[m,t,k].
+// It stores how many sessions are assigned to one module, session type and slot.
 type Cell struct {
-	X      int
-	Module int // index 0..N-1
-	Type   T
-	Slot   K
+	X      int // number of sessions
+	Module int // module index
+	Type   T   // Course, Worksheet or Practical
+	Slot   K   // Morning, Midday or LateAfternoon
 }
 
-// Solution is the decision variable X: one Cell for every (module, type,
-// slot), always in the same order, so cell (m,t,k) is at position idx(m,t,k):
-//
-//	(m=0,t=0,k=0) (m=0,t=0,k=1) (m=0,t=0,k=2) (m=0,t=1,k=0) ... (m=1,t=0,k=0) ...
-//
-// It always has N*NT*NK cells. Never append to it or remove cells, only change X.
+// Solution is one complete candidate: one Cell for every (module, type, slot).
+// Its length is always numberOfModules * NT * NK. Do not append or remove cells.
 type Solution []Cell
 
-// position of the cell (m,t,k) in the slice
-func idx(m int, t T, k K) int {
-	return m*NT*NK + int(t)*NK + int(k)
+// idx converts the three indexes (module, type, slot) into one slice position.
+func idx(module int, sessionType T, slot K) int {
+	return module*NT*NK + int(sessionType)*NK + int(slot)
 }
 
-// NewSolution returns the empty solution (every x = 0) for this problem.
+// NewSolution creates a complete solution in which every decision variable is zero.
+// The Cell metadata is filled so each position always represents the same variable.
 func NewSolution(p *Problem) Solution {
-	s := make(Solution, p.N()*NT*NK)
-	for m := 0; m < p.N(); m++ {
-		for t := T(0); t < NT; t++ {
-			for k := K(0); k < NK; k++ {
-				s[idx(m, t, k)] = Cell{Module: m, Type: t, Slot: k}
+	solution := make(Solution, p.N()*NT*NK)
+
+	for module := 0; module < p.N(); module++ {
+		for sessionType := T(0); sessionType < NT; sessionType++ {
+			for slot := K(0); slot < NK; slot++ {
+				position := idx(module, sessionType, slot)
+				solution[position] = Cell{
+					Module: module,
+					Type:   sessionType,
+					Slot:   slot,
+				}
 			}
 		}
 	}
-	return s
+
+	return solution
 }
 
-func (s Solution) Get(m int, t T, k K) int    { return s[idx(m, t, k)].X }
-func (s Solution) Set(m int, t T, k K, v int) { s[idx(m, t, k)].X = v }
+// Get returns x[module, sessionType, slot].
+func (s Solution) Get(module int, sessionType T, slot K) int {
+	return s[idx(module, sessionType, slot)].X
+}
 
-// Attended is the sum over the 3 slots: sessions attended for (m,t).
-func (s Solution) Attended(m int, t T) int {
+// Set changes x[module, sessionType, slot].
+func (s Solution) Set(module int, sessionType T, slot K, value int) {
+	s[idx(module, sessionType, slot)].X = value
+}
+
+// Attended returns the total number of sessions for one module and session type,
+// summed across all time slots.
+func (s Solution) Attended(module int, sessionType T) int {
 	total := 0
-	for k := K(0); k < NK; k++ {
-		total += s.Get(m, t, k)
+	for slot := K(0); slot < NK; slot++ {
+		total += s.Get(module, sessionType, slot)
 	}
 	return total
 }
 
-// Clone returns an independent copy (Cell only holds plain values).
+// Clone makes an independent copy of the solution.
 func (s Solution) Clone() Solution {
-	c := make(Solution, len(s))
-	copy(c, s)
-	return c
+	copyOfSolution := make(Solution, len(s))
+	copy(copyOfSolution, s)
+	return copyOfSolution
 }
